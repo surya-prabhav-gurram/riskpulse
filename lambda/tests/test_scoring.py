@@ -10,6 +10,12 @@ import os
 import sys
 import unittest
 
+# The fallback-selection test intentionally triggers a "Unknown SCORER" warning;
+# silence logging for the test process so output stays clean. Scorer code is
+# unchanged.
+import logging
+logging.disable(logging.CRITICAL)
+
 _TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 _LAMBDA_DIR = os.path.dirname(_TESTS_DIR)
 sys.path.insert(0, os.path.join(_LAMBDA_DIR, "score_api"))

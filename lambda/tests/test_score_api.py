@@ -28,6 +28,13 @@ import types
 import unittest
 from unittest.mock import MagicMock, patch
 
+# These tests deliberately drive the handlers' error paths (Kinesis throttled,
+# shard down, bad record), and the handlers correctly log those at ERROR with
+# stack traces -- valuable in production, noisy in a test run. Silence logging
+# for the test process only; the handler logging code is unchanged.
+import logging
+logging.disable(logging.CRITICAL)
+
 # ─── Stub redis + boto3 before importing handlers (no live deps needed) ───────
 sys.modules.setdefault("redis", MagicMock())
 sys.modules.setdefault("redis.connection", MagicMock())
