@@ -119,7 +119,7 @@ jobs:
           python-version: "3.12"
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
       - name: Install CDK + infra deps
         run: |
           npm install -g aws-cdk
@@ -127,8 +127,8 @@ jobs:
           pip install -r infra/requirements.txt
       - name: cdk synth
         working-directory: infra
-        # Synth with a placeholder layer ARN; no AWS credentials needed.
+        # No AWS credentials and no CDK_DEFAULT_ACCOUNT: app.py leaves the stack
+        # environment-agnostic, so synth needs no AWS calls (VPC uses dummy AZs).
         run: cdk synth --quiet
         env:
-          CDK_DEFAULT_ACCOUNT: "123456789012"
-          CDK_DEFAULT_REGION: us-east-1
+          JSII_SILENCE_WARNING_DEPRECATED_NODE_VERSION: "true"

@@ -34,3 +34,4 @@ cdk-outputs.json
 
 # Logs
 *.log
+.venv-cdk/
