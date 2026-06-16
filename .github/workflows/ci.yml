@@ -21,6 +21,46 @@ jobs:
       - name: Run Lambda handler tests
         run: python -m unittest discover -s lambda/tests -p 'test_*.py' -v
 
+  integration:
+    name: Integration tests (real Redis + DynamoDB Local)
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
+      dynamodb:
+        image: amazon/dynamodb-local:latest
+        ports:
+          - 8000:8000
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install redis boto3
+      - name: Create local DynamoDB tables
+        run: python scripts/local_init.py
+        env:
+          AWS_ACCESS_KEY_ID: local
+          AWS_SECRET_ACCESS_KEY: local
+          AWS_REGION: us-east-1
+      - name: Run integration tests
+        run: python -m unittest lambda.tests.test_integration_local -v
+        env:
+          AWS_ACCESS_KEY_ID: local
+          AWS_SECRET_ACCESS_KEY: local
+          AWS_REGION: us-east-1
+          EMIT_METRICS: "false"
+
   benchmark:
     name: Consistent-hash ring benchmark (stdlib only)
     runs-on: ubuntu-latest

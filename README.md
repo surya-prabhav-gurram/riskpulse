@@ -238,20 +238,52 @@ python scripts/loadgen.py --from-outputs build/cdk-outputs.json --rate 20 --dura
 ## Local Development (no AWS account)
 
 Run the scoring pipeline end to end on your laptop against local Redis +
-DynamoDB Local:
+DynamoDB Local. The fastest path is the one-shot target, which installs the
+Python deps (`redis`, `boto3`), starts the containers, creates the tables, and
+runs the demo:
 
 ```bash
-docker compose up -d        # start Redis (6379) + DynamoDB Local (8000)
-python scripts/local_init.py   # create local tables
-python scripts/local_demo.py   # seed a baseline, simulate velocity, score traffic
-# or all three at once:
 make local
-docker compose down
+```
+
+Or step by step:
+
+```bash
+make deps-local            # pip install redis boto3
+docker compose up -d       # start Redis (6379) + DynamoDB Local (8000)
+make local-init            # create local tables
+make local-demo            # seed a baseline, simulate velocity, score traffic
+docker compose down        # when finished
 ```
 
 `local_demo.py` exercises the real `_compute_score`/`_decide` logic and the same
 `VelocityWriter` the Lambdas use, including the fail-closed path when the
-velocity store is unreachable.
+velocity store is unreachable. It prints `All local demo checks PASSED` on
+success.
+
+### Integration tests against the local containers
+
+With the containers up and tables created, run the integration suite, which
+asserts the real Redis round-trip and DynamoDB baseline reads (it **skips**
+cleanly if the containers aren't reachable, so it's safe in any environment):
+
+```bash
+make test-integration
+```
+
+### Environment notes / gotchas
+
+- **Virtualenv vs. `python3`:** `make` invokes `python3` from `PATH`. If you use
+  a virtualenv, the Makefile auto-prefers `.venv/bin/python3` when a `.venv`
+  exists, so `make` works whether or not the venv is "activated". If you instead
+  install deps globally, use your platform's Python directly
+  (`python3 -m pip install redis boto3`; on externally-managed installs like
+  Homebrew, add `--break-system-packages`).
+- **Don't paste trailing `# comments` onto a `make` command line.** `make`
+  treats the `#` as a target name and stops with
+  `No rule to make target '#'`. Run the command without the comment.
+- Verify containers are healthy before `local-init`:
+  `docker compose ps` should list `riskpulse-redis` and `riskpulse-dynamodb`.
 
 ## Score API Reference
 

@@ -6,8 +6,10 @@
 SHELL := /bin/bash
 .DEFAULT_GOAL := help
 
-PY ?= python3
-PIP ?= pip3
+# Prefer a local virtualenv interpreter if one exists, else fall back to
+# python3 on PATH. Override explicitly with `make <target> PY=/path/to/python`.
+PY ?= $(shell [ -x .venv/bin/python3 ] && echo .venv/bin/python3 || echo python3)
+PIP ?= $(PY) -m pip
 
 .PHONY: help
 help: ## Show this help
@@ -25,8 +27,12 @@ build-layer: ## Build the Java shard-router Lambda layer zip
 test: test-python test-java ## Run all tests (Python + Java)
 
 .PHONY: test-python
-test-python: ## Run Python unit tests (handlers + scoring)
+test-python: ## Run Python unit tests (handlers + scoring; integration tests skip if no containers)
 	$(PY) -m unittest discover -s lambda/tests -p 'test_*.py' -v
+
+.PHONY: test-integration
+test-integration: ## Run integration tests against local Redis + DynamoDB Local
+	$(PY) -m unittest lambda.tests.test_integration_local -v
 
 .PHONY: test-glue
 test-glue: ## Run Glue PySpark job tests (requires pyspark)
@@ -59,8 +65,12 @@ local-init: ## Create the local DynamoDB tables
 local-demo: ## Run the offline end-to-end scoring demo
 	$(PY) scripts/local_demo.py
 
+.PHONY: deps-local
+deps-local: ## Install Python deps needed for local dev + integration tests (redis, boto3)
+	$(PIP) install redis boto3
+
 .PHONY: local
-local: local-up ## Bring up local stack, init tables, run the demo
+local: deps-local local-up ## Install deps, bring up local stack, init tables, run the demo
 	@echo "Waiting for containers to become healthy..."; sleep 5
 	$(MAKE) local-init
 	$(MAKE) local-demo
