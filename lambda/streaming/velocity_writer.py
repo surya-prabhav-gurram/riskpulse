@@ -54,7 +54,7 @@ class VelocityWriter:
     TXN_WINDOW_TTL = 300       # 5 minutes
     DEVICE_WINDOW_TTL = 86400  # 24 hours
 
-    def __init__(self, node_endpoints: List[str]):
+    def __init__(self, node_endpoints: List[str], wal=None):
         """
         Initialize connection pools for all shard nodes and build the routing
         ring from the same endpoints (so routing matches the Java layer).
@@ -62,7 +62,12 @@ class VelocityWriter:
         Args:
             node_endpoints: List of ElastiCache endpoint strings, e.g.
                            ["master.riskpulse.abc123.use1.cache.amazonaws.com:6379"]
+            wal: Optional WriteAheadLog. When provided, a failed velocity write
+                 is recorded to the WAL (WAL-on-failure) before the error is
+                 re-raised for Kinesis redelivery. When None (e.g. the read-only
+                 score API, or unit tests), writes behave exactly as before.
         """
+        self.wal = wal
         self.pools: Dict[str, ConnectionPool] = {}
         for endpoint in node_endpoints:
             host, port = self._parse_endpoint(endpoint)
@@ -100,15 +105,30 @@ class VelocityWriter:
         sum_key = f"user:{user_id}:txn_sum_5m"
         devices_key = f"user:{user_id}:devices_24h"
 
-        client = Redis(connection_pool=self.pools[node])
-        pipe = client.pipeline(transaction=False)
-        pipe.incr(count_key)
-        pipe.expire(count_key, self.TXN_WINDOW_TTL)
-        pipe.incrbyfloat(sum_key, amount)
-        pipe.expire(sum_key, self.TXN_WINDOW_TTL)
-        pipe.sadd(devices_key, device_id)
-        pipe.expire(devices_key, self.DEVICE_WINDOW_TTL)
-        pipe.execute()
+        try:
+            client = Redis(connection_pool=self.pools[node])
+            pipe = client.pipeline(transaction=False)
+            pipe.incr(count_key)
+            pipe.expire(count_key, self.TXN_WINDOW_TTL)
+            pipe.incrbyfloat(sum_key, amount)
+            pipe.expire(sum_key, self.TXN_WINDOW_TTL)
+            pipe.sadd(devices_key, device_id)
+            pipe.expire(devices_key, self.DEVICE_WINDOW_TTL)
+            pipe.execute()
+        except Exception as e:
+            # WAL-on-failure: durably record that this write did not reach Redis,
+            # then re-raise so the handler reports the record in batchItemFailures
+            # and Kinesis redelivers it. The WAL entry survives process death;
+            # the re-raise drives the normal retry. See wal.py for the rationale.
+            if self.wal is not None:
+                self.wal.record_failed_write(
+                    key=f"user:{user_id}:velocity",
+                    fields={"amount": amount, "device_id": device_id},
+                    ttl_seconds=self.TXN_WINDOW_TTL,
+                    node_endpoint=node,
+                    reason=f"{type(e).__name__}: {e}",
+                )
+            raise
 
     def get_velocity(self, user_id: str) -> Dict[str, str]:
         """

@@ -36,6 +36,7 @@ from typing import Any
 import boto3
 
 from velocity_writer import VelocityWriter
+from wal import WriteAheadLog
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -50,7 +51,11 @@ def _get_velocity_writer() -> VelocityWriter:
     if velocity_writer is None:
         redis_nodes = os.environ.get("REDIS_NODES", "localhost:6379").split(",")
         logger.info("Initializing VelocityWriter with nodes: %s", redis_nodes)
-        velocity_writer = VelocityWriter(redis_nodes)
+        # WAL-on-failure durability: a velocity write that cannot reach Redis is
+        # recorded to the DynamoDB WAL before the error propagates to the batch
+        # response (which makes Kinesis redeliver the record). See wal.py.
+        wal = WriteAheadLog()
+        velocity_writer = VelocityWriter(redis_nodes, wal=wal)
     return velocity_writer
 
 
