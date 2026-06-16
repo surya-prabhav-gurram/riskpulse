@@ -410,12 +410,16 @@ class RiskPulseStack(Stack):
         )
 
         # ── CloudFront — Dashboard ─────────────────────────────────────────────
-        oac = cloudfront.S3OriginAccessControl(self, "DashboardOAC")
+        # Origin Access Identity (OAI) locks the dashboard S3 bucket so it is
+        # only reachable through CloudFront, not via a public bucket URL. (OAI is
+        # the stable, long-supported construct; the newer OAC API varies across
+        # aws-cdk-lib versions, so OAI keeps synth reproducible against the pin.)
+        oai = cloudfront.OriginAccessIdentity(self, "DashboardOAI")
         dashboard_distribution = cloudfront.Distribution(
             self, "DashboardDistribution",
             default_behavior=cloudfront.BehaviorOptions(
-                origin=origins.S3BucketOrigin.with_origin_access_control(
-                    dashboard_bucket, origin_access_control=oac
+                origin=origins.S3Origin(
+                    dashboard_bucket, origin_access_identity=oai
                 ),
                 viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
                 cache_policy=cloudfront.CachePolicy.CACHING_DISABLED,
