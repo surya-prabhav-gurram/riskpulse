@@ -1,0 +1,36 @@
+# Build artifacts
+build/
+router/target/
+*.zip
+*.jar
+!router/pom.xml
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+dist/
+
+# CDK
+infra/cdk.out/
+infra/.cdk.staging/
+
+# Java
+*.class
+
+# IDE
+.idea/
+*.iml
+.vscode/
+.DS_Store
+
+# AWS
+.aws/
+cdk-outputs.json
+
+# Logs
+*.log

@@ -1,0 +1,35 @@
+# docker-compose.yml
+# ===================
+# Local development stack for RiskPulse — runs the two stateful dependencies
+# (Redis for velocity counters, DynamoDB Local for the WAL + risk-features
+# tables) so you can exercise the handlers and the Java router without any AWS
+# account.
+#
+#   docker compose up -d           # start Redis + DynamoDB Local
+#   make local-init                # create the local DynamoDB tables
+#   make local-demo                # run the offline end-to-end demo
+#   docker compose down            # stop everything
+#
+# Endpoints once up:
+#   Redis            -> localhost:6379
+#   DynamoDB Local   -> http://localhost:8000   (region/creds are dummy)
+
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: riskpulse-redis
+    ports:
+      - "6379:6379"
+    command: ["redis-server", "--appendonly", "no", "--save", ""]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  dynamodb:
+    image: amazon/dynamodb-local:latest
+    container_name: riskpulse-dynamodb
+    ports:
+      - "8000:8000"
+    command: ["-jar", "DynamoDBLocal.jar", "-inMemory", "-sharedDb"]

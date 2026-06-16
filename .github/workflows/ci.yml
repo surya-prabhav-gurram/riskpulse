@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  python:
+    name: Python tests (handlers + scoring)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install handler dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install redis boto3
+      - name: Run Lambda handler tests
+        run: python -m unittest discover -s lambda/tests -p 'test_*.py' -v
+
+  benchmark:
+    name: Consistent-hash ring benchmark (stdlib only)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run benchmark (asserts hash uniformity passes)
+        run: |
+          OUT=$(python scripts/benchmark.py --keys 50000 --nodes 3 --vnodes 150)
+          echo "$OUT"
+          echo "$OUT" | grep -q "PASS (uniform)" \
+            || { echo "::error::Hash uniformity check failed"; exit 1; }
+
+  glue:
+    name: Glue PySpark job tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "11"
+      - name: Install PySpark test deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install "pyspark==3.5.1" pytest boto3
+      - name: Run baseline aggregation tests
+        run: python -m pytest glue/test_baseline_job.py -v
+
+  java:
+    name: Java router tests (Maven)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+      - name: Run Maven tests
+        working-directory: router
+        run: mvn -B test
+
+  cdk-synth:
+    name: CDK synth (infra compiles)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Install CDK + infra deps
+        run: |
+          npm install -g aws-cdk
+          python -m pip install --upgrade pip
+          pip install -r infra/requirements.txt
+      - name: cdk synth
+        working-directory: infra
+        # Synth with a placeholder layer ARN; no AWS credentials needed.
+        run: cdk synth --quiet
+        env:
+          CDK_DEFAULT_ACCOUNT: "123456789012"
+          CDK_DEFAULT_REGION: us-east-1

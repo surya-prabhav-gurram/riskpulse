@@ -1,0 +1,459 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RiskPulse — Ops Dashboard</title>
+  <!-- Optional deploy-time config: CDK writes config.js with window.SCORE_API_URL
+       so the dashboard can poll /health for real shard status. Missing file is
+       fine (dashboard runs in SIM mode). -->
+  <script src="config.js" onerror="void 0"></script>
+  <style>
+    :root {
+      --bg: #0f1117;
+      --surface: #1a1d27;
+      --border: #2a2d3a;
+      --text: #e2e8f0;
+      --text-muted: #64748b;
+      --green: #22c55e;
+      --yellow: #eab308;
+      --red: #ef4444;
+      --blue: #3b82f6;
+      --purple: #a855f7;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: var(--bg); color: var(--text); font-family: 'Inter', system-ui, sans-serif; font-size: 14px; }
+    header { border-bottom: 1px solid var(--border); padding: 16px 24px; display: flex; align-items: center; gap: 12px; }
+    header h1 { font-size: 18px; font-weight: 600; }
+    .badge { padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 600; letter-spacing: 0.05em; }
+    .badge-live { background: #14532d; color: var(--green); }
+    .status-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); display: inline-block; margin-right: 6px; animation: pulse 2s infinite; }
+    @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.4; } }
+    .last-updated { margin-left: auto; color: var(--text-muted); font-size: 12px; }
+    main { padding: 24px; display: grid; gap: 16px; }
+    .row { display: grid; gap: 16px; }
+    .row-4 { grid-template-columns: repeat(4, 1fr); }
+    .row-3 { grid-template-columns: repeat(3, 1fr); }
+    .row-2 { grid-template-columns: repeat(2, 1fr); }
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 20px; }
+    .card-title { font-size: 12px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.08em; margin-bottom: 12px; }
+    .metric-value { font-size: 32px; font-weight: 700; }
+    .metric-sub { font-size: 12px; color: var(--text-muted); margin-top: 4px; }
+    .metric-green { color: var(--green); }
+    .metric-yellow { color: var(--yellow); }
+    .metric-red { color: var(--red); }
+    .metric-blue { color: var(--blue); }
+
+    /* Decision bar */
+    .decision-bar { height: 12px; border-radius: 6px; overflow: hidden; display: flex; margin: 12px 0 8px; }
+    .decision-allow { background: var(--green); }
+    .decision-review { background: var(--yellow); }
+    .decision-block { background: var(--red); }
+    .legend { display: flex; gap: 16px; font-size: 12px; color: var(--text-muted); }
+    .legend-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; margin-right: 4px; }
+
+    /* Ring diagram */
+    .ring-container { display: flex; justify-content: center; }
+    svg text { fill: var(--text); font-family: inherit; }
+
+    /* WAL table */
+    .wal-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    .wal-table th { text-align: left; color: var(--text-muted); font-weight: 500; padding: 8px 0; border-bottom: 1px solid var(--border); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; }
+    .wal-table td { padding: 10px 0; border-bottom: 1px solid var(--border); }
+    .status-pill { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 600; }
+    .status-committed { background: #14532d; color: var(--green); }
+    .status-pending { background: #713f12; color: var(--yellow); }
+    .status-failed { background: #450a0a; color: var(--red); }
+
+    /* Score trend chart */
+    .sparkline { width: 100%; height: 80px; }
+
+    /* Block rate trend */
+    .block-rate-chart { width: 100%; height: 120px; }
+
+    /* Node table */
+    .node-row { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--border); }
+    .node-row:last-child { border-bottom: none; }
+    .node-name { font-family: monospace; font-size: 12px; color: var(--blue); flex: 1; }
+    .node-pct { font-size: 13px; font-weight: 600; width: 52px; text-align: right; }
+    .node-bar-bg { flex: 2; height: 6px; background: var(--border); border-radius: 3px; overflow: hidden; }
+    .node-bar-fill { height: 100%; background: var(--purple); border-radius: 3px; }
+    .node-vcount { font-size: 11px; color: var(--text-muted); width: 70px; text-align: right; }
+
+    @media (max-width: 1100px) {
+      .row-4 { grid-template-columns: repeat(2, 1fr); }
+      .row-3 { grid-template-columns: 1fr 1fr; }
+    }
+    @media (max-width: 700px) {
+      .row-4, .row-3, .row-2 { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+<header>
+  <span class="status-dot"></span>
+  <h1>RiskPulse</h1>
+  <span class="badge badge-live" id="mode-badge">SIM</span>
+  <span class="last-updated" id="last-updated">Updating…</span>
+</header>
+
+<main>
+  <!-- Row 1: KPI cards -->
+  <div class="row row-4">
+    <div class="card">
+      <div class="card-title">Transactions / min</div>
+      <div class="metric-value metric-blue" id="txn-per-min">—</div>
+      <div class="metric-sub" id="txn-trend">Loading…</div>
+    </div>
+    <div class="card">
+      <div class="card-title">Score p99 latency</div>
+      <div class="metric-value" id="latency-p99">—</div>
+      <div class="metric-sub">Budget: 50ms</div>
+    </div>
+    <div class="card">
+      <div class="card-title">Block rate</div>
+      <div class="metric-value" id="block-rate">—</div>
+      <div class="metric-sub" id="block-trend">—</div>
+    </div>
+    <div class="card">
+      <div class="card-title">WAL pending</div>
+      <div class="metric-value" id="wal-pending">—</div>
+      <div class="metric-sub" id="wal-status">—</div>
+    </div>
+  </div>
+
+  <!-- Row 2: Decision distribution + Ring status -->
+  <div class="row row-2">
+    <div class="card">
+      <div class="card-title">Decision distribution (last 5 min)</div>
+      <div class="decision-bar" id="decision-bar">
+        <div class="decision-allow" style="width:70%"></div>
+        <div class="decision-review" style="width:20%"></div>
+        <div class="decision-block" style="width:10%"></div>
+      </div>
+      <div class="legend">
+        <span><span class="legend-dot" style="background:var(--green)"></span>Allow <b id="allow-pct">—</b></span>
+        <span><span class="legend-dot" style="background:var(--yellow)"></span>Review <b id="review-pct">—</b></span>
+        <span><span class="legend-dot" style="background:var(--red)"></span>Block <b id="block-pct">—</b></span>
+      </div>
+      <div style="margin-top:20px">
+        <div class="card-title">Block rate over time</div>
+        <canvas class="block-rate-chart" id="block-rate-chart"></canvas>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">Consistent Hash Ring — shard distribution</div>
+      <div class="ring-container">
+        <canvas id="ring-canvas" width="260" height="200"></canvas>
+      </div>
+      <div id="node-list" style="margin-top:12px"></div>
+    </div>
+  </div>
+
+  <!-- Row 3: WAL status + Scoring trend -->
+  <div class="row row-2">
+    <div class="card">
+      <div class="card-title">WAL entry status (last 24h)</div>
+      <table class="wal-table">
+        <thead><tr><th>Status</th><th>Count</th><th>Trend</th></tr></thead>
+        <tbody id="wal-table-body">
+          <tr><td colspan="3" style="color:var(--text-muted)">Loading…</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <div class="card-title">Score distribution over time</div>
+      <canvas class="sparkline" id="score-chart" style="height:160px"></canvas>
+    </div>
+  </div>
+</main>
+
+<script>
+// ─── Simulated real-time data (replace with actual API calls in production) ───
+
+const SCORE_API_URL = window.SCORE_API_URL || '';  // injected at deploy time via config.js
+
+const state = {
+  txnPerMin: 1240,
+  latencyP99: 18,
+  blockRate: 6.2,
+  walPending: 3,
+  allow: 72,
+  review: 22,
+  block: 6,
+  blockHistory: [],
+  scoreHistory: { allow: [], review: [], block: [] },
+  nodes: [
+    { name: 'shard-1.riskpulse.cache.amazonaws.com:6379', pct: 33.8, vnodes: 150 },
+    { name: 'shard-2.riskpulse.cache.amazonaws.com:6379', pct: 32.4, vnodes: 150 },
+  ],
+  walStats: { committed: 48231, pending: 3, failed: 0 },
+};
+
+// Seed history
+for (let i = 0; i < 20; i++) {
+  const t = 20 - i;
+  state.blockHistory.push(5 + Math.sin(t * 0.4) * 2 + Math.random());
+  state.scoreHistory.allow.push(70 + Math.random() * 5);
+  state.scoreHistory.review.push(22 + Math.random() * 4);
+  state.scoreHistory.block.push(5 + Math.random() * 3);
+}
+
+// ─── Simulate tick ───
+function tick() {
+  state.txnPerMin = Math.round(1200 + Math.random() * 200 - 100);
+  state.latencyP99 = Math.round(14 + Math.random() * 12);
+  state.blockRate = +(5 + Math.random() * 4).toFixed(1);
+  state.walPending = Math.floor(Math.random() * 8);
+
+  const noise = () => (Math.random() - 0.5) * 3;
+  state.allow = Math.max(60, Math.min(85, state.allow + noise()));
+  state.block = Math.max(3, Math.min(15, state.block + noise() * 0.3));
+  state.review = 100 - state.allow - state.block;
+
+  state.blockHistory.push(state.blockRate);
+  if (state.blockHistory.length > 30) state.blockHistory.shift();
+
+  state.scoreHistory.allow.push(state.allow);
+  state.scoreHistory.review.push(state.review);
+  state.scoreHistory.block.push(state.block);
+  for (const k of ['allow','review','block']) {
+    if (state.scoreHistory[k].length > 30) state.scoreHistory[k].shift();
+  }
+
+  state.walStats.committed += Math.floor(state.txnPerMin / 60 * 5);
+  state.walStats.pending = state.walPending;
+}
+
+// ─── Render ───
+function render() {
+  // KPIs
+  document.getElementById('txn-per-min').textContent = state.txnPerMin.toLocaleString();
+  document.getElementById('txn-trend').textContent = 'transactions / minute';
+
+  const lat = document.getElementById('latency-p99');
+  lat.textContent = state.latencyP99 + 'ms';
+  lat.className = 'metric-value ' + (state.latencyP99 < 30 ? 'metric-green' : state.latencyP99 < 45 ? 'metric-yellow' : 'metric-red');
+
+  const br = document.getElementById('block-rate');
+  br.textContent = state.blockRate + '%';
+  br.className = 'metric-value ' + (state.blockRate < 10 ? 'metric-green' : state.blockRate < 20 ? 'metric-yellow' : 'metric-red');
+  document.getElementById('block-trend').textContent = state.blockRate > 15 ? '⚠ elevated — check scoring model' : 'within normal range';
+
+  const wp = document.getElementById('wal-pending');
+  wp.textContent = state.walPending;
+  wp.className = 'metric-value ' + (state.walPending < 20 ? 'metric-green' : state.walPending < 100 ? 'metric-yellow' : 'metric-red');
+  document.getElementById('wal-status').textContent = state.walPending > 100 ? '⚠ recovery lagging' : 'nominal';
+
+  // Decision bar
+  const a = state.allow.toFixed(1), r = state.review.toFixed(1), b = state.block.toFixed(1);
+  const bar = document.getElementById('decision-bar');
+  bar.children[0].style.width = a + '%';
+  bar.children[1].style.width = r + '%';
+  bar.children[2].style.width = b + '%';
+  document.getElementById('allow-pct').textContent = a + '%';
+  document.getElementById('review-pct').textContent = r + '%';
+  document.getElementById('block-pct').textContent = b + '%';
+
+  // WAL table
+  const tbody = document.getElementById('wal-table-body');
+  tbody.innerHTML = [
+    ['committed', state.walStats.committed.toLocaleString(), '+' + Math.floor(state.txnPerMin / 60) + '/s'],
+    ['pending', state.walStats.pending, state.walStats.pending > 100 ? '⚠ high' : 'nominal'],
+    ['failed', state.walStats.failed, state.walStats.failed > 0 ? '⚠ check logs' : 'clean'],
+  ].map(([status, count, trend]) =>
+    `<tr>
+      <td><span class="status-pill status-${status}">${status.toUpperCase()}</span></td>
+      <td><b>${count}</b></td>
+      <td style="color:var(--text-muted)">${trend}</td>
+    </tr>`
+  ).join('');
+
+  // Node list
+  const nodeList = document.getElementById('node-list');
+  nodeList.innerHTML = state.nodes.map(n =>
+    `<div class="node-row">
+      <div class="node-name">${n.name}</div>
+      <div class="node-pct">${n.pct.toFixed(1)}%</div>
+      <div class="node-bar-bg"><div class="node-bar-fill" style="width:${(n.pct/50*100).toFixed(0)}%"></div></div>
+      <div class="node-vcount">${n.vnodes} vnodes</div>
+    </div>`
+  ).join('');
+
+  document.getElementById('last-updated').textContent = 'Updated ' + new Date().toLocaleTimeString();
+
+  renderRing();
+  renderBlockChart();
+  renderScoreChart();
+}
+
+// ─── Ring diagram ───
+function renderRing() {
+  const canvas = document.getElementById('ring-canvas');
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+  const cx = W / 2, cy = H / 2, R = 80;
+
+  ctx.clearRect(0, 0, W, H);
+
+  // Ring circle
+  ctx.beginPath();
+  ctx.arc(cx, cy, R, 0, Math.PI * 2);
+  ctx.strokeStyle = '#2a2d3a';
+  ctx.lineWidth = 16;
+  ctx.stroke();
+
+  const colors = ['#3b82f6', '#a855f7', '#22c55e', '#eab308'];
+  const total = state.nodes.reduce((s, n) => s + n.pct, 0);
+  let angle = -Math.PI / 2;
+
+  state.nodes.forEach((node, i) => {
+    const sweep = (node.pct / total) * Math.PI * 2;
+    ctx.beginPath();
+    ctx.arc(cx, cy, R, angle, angle + sweep);
+    ctx.strokeStyle = colors[i % colors.length];
+    ctx.lineWidth = 16;
+    ctx.stroke();
+    angle += sweep;
+  });
+
+  // Center text
+  ctx.fillStyle = '#e2e8f0';
+  ctx.font = 'bold 14px Inter,system-ui,sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(state.nodes.length + ' shards', cx, cy - 8);
+  ctx.font = '11px Inter,system-ui,sans-serif';
+  ctx.fillStyle = '#64748b';
+  ctx.fillText((state.nodes.length * 150) + ' vnodes', cx, cy + 10);
+}
+
+// ─── Block rate sparkline ───
+function renderBlockChart() {
+  const canvas = document.getElementById('block-rate-chart');
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width = canvas.offsetWidth, H = canvas.height = 80;
+  const data = state.blockHistory;
+  const max = Math.max(...data, 25), min = 0;
+
+  ctx.clearRect(0, 0, W, H);
+
+  // Threshold line at 20%
+  const threshY = H - ((20 - min) / (max - min)) * H;
+  ctx.setLineDash([4, 4]);
+  ctx.strokeStyle = '#ef4444';
+  ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(0, threshY); ctx.lineTo(W, threshY); ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Area fill
+  ctx.beginPath();
+  data.forEach((v, i) => {
+    const x = (i / (data.length - 1)) * W;
+    const y = H - ((v - min) / (max - min)) * H;
+    i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+  });
+  ctx.lineTo(W, H); ctx.lineTo(0, H); ctx.closePath();
+  ctx.fillStyle = 'rgba(239,68,68,0.1)';
+  ctx.fill();
+
+  // Line
+  ctx.beginPath();
+  data.forEach((v, i) => {
+    const x = (i / (data.length - 1)) * W;
+    const y = H - ((v - min) / (max - min)) * H;
+    i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+  });
+  ctx.strokeStyle = '#ef4444';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+}
+
+// ─── Score stacked area chart ───
+function renderScoreChart() {
+  const canvas = document.getElementById('score-chart');
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width = canvas.offsetWidth, H = canvas.height = 160;
+
+  ctx.clearRect(0, 0, W, H);
+
+  const layers = [
+    { key: 'allow', color: '#22c55e' },
+    { key: 'review', color: '#eab308' },
+    { key: 'block', color: '#ef4444' },
+  ];
+  const data = state.scoreHistory;
+  const n = data.allow.length;
+
+  layers.forEach(({ key, color }) => {
+    ctx.beginPath();
+    for (let i = 0; i < n; i++) {
+      const x = (i / (n - 1)) * W;
+      const y = H - (data[key][i] / 100) * H;
+      i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+    }
+    ctx.lineTo(W, H); ctx.lineTo(0, H); ctx.closePath();
+    ctx.fillStyle = color + '33';
+    ctx.fill();
+    ctx.beginPath();
+    for (let i = 0; i < n; i++) {
+      const x = (i / (n - 1)) * W;
+      const y = H - (data[key][i] / 100) * H;
+      i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+    }
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  });
+}
+
+// ─── Boot ───
+tick(); render();
+setInterval(() => { tick(); render(); }, 3000);
+
+// ─── Optional live mode ───────────────────────────────────────────────────
+// If a score API URL is injected at deploy time (window.SCORE_API_URL), poll
+// the /health endpoint and reflect REAL shard status + node list. The charts
+// remain simulated (per-transaction metrics aren't exposed by a single
+// endpoint), but shard health and the LIVE badge become real. On any error we
+// silently fall back to simulation so the dashboard never goes blank.
+async function pollHealth() {
+  if (!SCORE_API_URL) return;
+  const badge = document.getElementById('mode-badge');
+  try {
+    const res = await fetch(SCORE_API_URL.replace(/\/$/, '') + '/health',
+      { cache: 'no-store' });
+    const data = await res.json();
+    const shards = data.shards || {};
+    const names = Object.keys(shards);
+    if (names.length) {
+      // Rebuild the node list from real shard endpoints; keep simulated
+      // vnode/pct values for the ring visual (ownership % isn't in /health).
+      const evenPct = (100 / names.length);
+      state.nodes = names.map((name, i) => ({
+        name,
+        pct: state.nodes[i] ? state.nodes[i].pct : evenPct,
+        vnodes: 150,
+        up: shards[name],
+      }));
+    }
+    const allUp = names.length && names.every(n => shards[n]);
+    badge.textContent = allUp ? 'LIVE' : 'DEGRADED';
+    badge.style.background = allUp ? '#14532d' : '#7f1d1d';
+    badge.style.color = allUp ? 'var(--green)' : 'var(--red)';
+  } catch (e) {
+    // Score API unreachable -> stay in simulation mode.
+    badge.textContent = 'SIM';
+    badge.style.background = '';
+    badge.style.color = '';
+  }
+}
+if (SCORE_API_URL) {
+  pollHealth();
+  setInterval(pollHealth, 5000);
+}
+</script>
+</body>
+</html>
