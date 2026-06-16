@@ -1,21 +1,43 @@
 # RiskPulse — Real-Time Fraud Risk Scoring Platform
 
-RiskPulse scores each transaction (card swipe, login, transfer) for fraud risk in real time, feeding a decision API used by a payment gateway during the authorization window (~50ms budget). A batch pipeline builds daily per-user behavioral baselines.
+[![CI](https://github.com/surya-prabhav-gurram/riskpulse/actions/workflows/ci.yml/badge.svg)](https://github.com/surya-prabhav-gurram/riskpulse/actions/workflows/ci.yml)
 
-**At a glance:** a Java consistent-hash shard router (virtual nodes, N=2 replication, DynamoDB-backed write-ahead log) packaged as a Lambda layer; Python Lambdas for ingest, streaming velocity counters, and the fail-closed scoring API; a PySpark/Glue daily baseline job; full AWS CDK infrastructure; an ops dashboard; and a one-command local stack (Docker) so you can run the whole scoring path without an AWS account. Tested end to end — `make test` runs the Java, Python, and Glue suites; `make local` runs an offline demo; `make smoke` gates a live deployment.
+RiskPulse scores each transaction (card swipe, login, transfer) for fraud risk in real time, feeding a decision API a payment gateway calls inside the authorization window (~50 ms budget). A batch pipeline builds daily per-user behavioral baselines. It runs end to end on a laptop with no AWS account (`make local`) and deploys to AWS via CDK.
+
+The interesting parts of this system are not the happy path — they're what it does when a signal is missing or a shard is down. The four decisions below are the ones worth reading; each is implemented and tested, not just asserted.
+
+### 1. Fail-closed on the risk path (CAP: choose CP)
+
+When the velocity store for a user is unreachable, the score API does **not** assume "no data = low risk" and approve. It returns `decision: "review"` with `reason: "velocity_unavailable"` and routes to manual review. A missing signal on a fraud path is itself a risk signal — a false positive is recoverable, a false negative means the money is gone. Cache downtime becomes an alertable review-rate spike rather than a silent fraud-loss window. (See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) → CAP decision.)
+
+### 2. Consistent-hash sharding with cross-language parity
+
+Shard routing uses a virtual-node consistent hash ring (150 vnodes/node), so adding or removing a Redis shard remaps only ~1/N of keys instead of nearly all of them (measured: ~25% remap on a node add, not ~75%+). The ring is implemented **twice** — in Java (`ConsistentHashRing.java`, the shard-router Lambda layer) and in Python (`consistent_hash_ring.py`, the streaming + scoring hot path, which avoids JVM startup). Because both must route a user to the *same* shard or velocity counters would split across nodes, a shared fixture (`router/src/test/resources/ring_parity_fixture.json`) is asserted by **both** `RingParityTest.java` and `test_consistent_hash_ring.py`: identical hash values and identical key→node assignments. If either implementation drifts on hashing, vnode layout, or lookup, one of the two test suites fails.
+
+### 3. Durability via a write-ahead log, latency via Redis (WAL-on-failure)
+
+The streaming consumer writes velocity counters straight to ElastiCache for speed. A velocity write that **fails** (shard unreachable) is recorded to a DynamoDB-backed write-ahead log before the error propagates, then the record is returned in `batchItemFailures` so Kinesis redelivers it. The success path (>99% of events) touches no DynamoDB and adds zero latency; the WAL is the durable failure ledger that survives process death (a Lambda OOM/timeout would otherwise lose the in-memory retry list). Kinesis provides redelivery; the WAL provides durability across both. The Java layer (`WriteAheadLog.java`, `ReplicationManager.java`) implements the full `PENDING → replicate (N=2) → COMMITTED` path with background recovery, sharing the same DynamoDB table and schema as the Python WAL.
+
+### 4. Pluggable scoring behind a stable interface
+
+Scoring sits behind a small `Scorer` interface (`scoring.py`) returning a `ScoreResult` with `score`, `decision`, `reasons`, and `model_version`. The default `HeuristicScorer` is transparent and explainable; a model-backed scorer drops in by implementing `Scorer` and setting the `SCORER` env var, with **no handler change**. No ML runtime is imported into the auth-path Lambda by default — a deliberate choice, since hundreds of ms of cold start and a heavy dependency are a poor trade inside a 50 ms budget. The production pattern is a lightweight in-process model (coefficients loaded as data) or a separately-scaled inference service; both fit the same seam.
 
 ## Architecture
 
 ```
 Transaction events (POS, web, mobile)
   -> API Gateway (HTTP API) -> Lambda (ingest, Python)
-       -> Kinesis Data Streams (txn-events)
+       -> Kinesis Data Streams (txn-events)            [durable, replayable buffer]
             -> Lambda (streaming consumer, Python)
-                 -> shard-router-layer.jar (Java Lambda Layer)
-                      -> ConsistentHashRing (vnodes) -> ElastiCache Redis shards
-                           (velocity counters, device fingerprints, session state)
-                      -> WriteAheadLog -> DynamoDB (WAL table)
-                      -> ReplicationManager (N=2 quorum)
+                 -> ConsistentHashRing (Python vnodes) -> ElastiCache Redis shards
+                 |      (velocity counters, device fingerprints, session state)
+                 -> on write failure: WriteAheadLog -> DynamoDB (WAL table)
+                        then record returned in batchItemFailures (Kinesis redelivers)
+
+  Java shard-router Lambda layer (router/, packaged JAR): reference implementation
+  of the durable write path -- ConsistentHashRing + WriteAheadLog (PENDING ->
+  COMMITTED) + ReplicationManager (N=2 quorum), sharing the WAL table + schema and
+  ring algorithm with the Python hot path (parity-tested).
 
 Batch side:
   Kinesis -> Kinesis Firehose -> S3 (raw txn events, partitioned)
@@ -25,12 +47,12 @@ Batch side:
 
 Serving / Dashboard:
   CloudFront -> S3 (static ops dashboard) -> API Gateway -> Lambda (score API)
-       -> reads velocity counters from ElastiCache (hot path, <5ms)
-       -> reads baselines from DynamoDB (warm path, <10ms)
-       -> returns risk score 0-100 + decision (allow/review/block)
+       -> reads velocity counters from ElastiCache (hot path, <5ms)   [fail-closed]
+       -> reads baselines from DynamoDB (warm path, <10ms)            [miss tolerated]
+       -> pluggable Scorer -> risk score 0-100 + decision (allow/review/block)
 ```
 
-**Key design decisions**: see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full CAP theorem tradeoff (CP, fail-closed), Java Lambda Layer versioning strategy, and DynamoDB schema design.
+**Key design decisions**: see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full CAP theorem tradeoff (CP, fail-closed), the Java Lambda Layer versioning strategy, cross-language ring parity, and DynamoDB schema design.
 
 ## Repository Layout
 
@@ -45,6 +67,9 @@ riskpulse/
     src/test/java/com/riskpulse/
       ConsistentHashRingTest.java
       ReplicationManagerTest.java
+      RingParityTest.java       Asserts Java ring == Python ring via shared fixture
+    src/test/resources/
+      ring_parity_fixture.json  Shared key->node + hash fixture (Python-generated)
     pom.xml                     maven-shade-plugin fat JAR build
 
   lambda/
@@ -52,18 +77,27 @@ riskpulse/
       handler.py
       requirements.txt
     streaming/                  Kinesis consumer -> velocity counter writes
-      handler.py
-      velocity_writer.py        Python Redis client (same hash as Java router)
+      handler.py                constructs the WAL and passes it to VelocityWriter
+      velocity_writer.py        Python Redis client; WAL-on-failure durability
+      consistent_hash_ring.py   Python port of the Java ring (parity-tested)
+      wal.py                    DynamoDB WAL (shared schema with Java WriteAheadLog)
       requirements.txt
     score_api/                  GET /score/{user_id} + GET /health
       handler.py                velocity (Redis, fail-closed) + baseline (DynamoDB)
+      scoring.py                Scorer interface + HeuristicScorer (default)
       velocity_writer.py
+      consistent_hash_ring.py
+      wal.py
       requirements.txt
     wal_monitor/                Scheduled Lambda -> emits WalPendingCount metric
       handler.py
       requirements.txt
     tests/
-      test_score_api.py         Unit tests (mock Redis + Kinesis + DynamoDB)
+      test_score_api.py         Handler tests (mock Redis + Kinesis + DynamoDB)
+      test_scoring.py           Scorer rules, decision bands, model_version, selection
+      test_consistent_hash_ring.py  Ring balance, minimal remap, fixture parity
+      test_wal.py               WAL-on-failure behavior + schema parity
+      test_integration_local.py Real Redis + DynamoDB Local round-trips (skips if absent)
 
   glue/
     baseline_aggregation_job.py PySpark daily job: per-user spend patterns,
@@ -71,13 +105,13 @@ riskpulse/
     test_baseline_job.py        Local PySpark tests for the aggregation logic
 
   infra/                        AWS CDK (Python)
-    app.py                      CDK app entry point (referenced by cdk.json)
+    app.py                      CDK app entry point; environment-agnostic synth
     riskpulse_stack.py          VPC, ElastiCache, Kinesis, Firehose, Glue, S3,
                                  DynamoDB (WAL + risk_features), Lambda,
                                  API Gateway, CloudFront, EventBridge,
                                  CloudWatch alarms + SNS
     cdk.json
-    requirements.txt
+    requirements.txt            aws-cdk-lib pinned for reproducible synth
 
   dashboard/                    Static ops dashboard (S3 + CloudFront)
     index.html                  Score distribution, ring status, WAL pending,
@@ -98,7 +132,7 @@ riskpulse/
 
   docker-compose.yml            Local Redis + DynamoDB Local for offline dev
   Makefile                      One-command build / test / deploy / local flows
-  .github/workflows/ci.yml      CI: Python, Java, Glue, benchmark, cdk synth
+  .github/workflows/ci.yml      CI: Python, integration, Java, Glue, benchmark, cdk synth
 ```
 
 ## Quick Start
@@ -171,6 +205,7 @@ Expected response:
   "score": 0,
   "decision": "allow",
   "reasons": [],
+  "model_version": "heuristic-v1",
   "velocity": {"txn_count_5m": "1", "txn_sum_5m": "149.99", "distinct_devices_24h": "1"},
   "baseline": {"avg_txn_amount": 50.0, "typical_device_count": 1}
 }
@@ -182,7 +217,8 @@ After several rapid transactions:
   "user_id": "user-42",
   "score": 50,
   "decision": "review",
-  "reasons": ["elevated_txn_velocity", "amount_above_baseline"]
+  "reasons": ["elevated_txn_velocity", "amount_above_baseline"],
+  "model_version": "heuristic-v1"
 }
 ```
 
@@ -203,13 +239,14 @@ the hash function (expects **PASS**).
 # Everything (Python + Java) via the Makefile:
 make test
 
-# Python handlers + scoring (no external services needed; redis/boto3 are stubbed):
+# Python handlers + scoring + ring + WAL (no external services needed; redis/boto3 are stubbed):
 python -m unittest discover -s lambda/tests -p 'test_*.py' -v
 #   or, with pytest installed:
 pip install pytest redis boto3 && pytest lambda/tests/
 
-# Java router (works on any JDK 11+, including JDK 21/26 — the tests use a
-# hand-written fake DynamoDB client, not Mockito's JVM bytecode instrumentation):
+# Java router, including cross-language ring parity (works on any JDK 11+,
+# including JDK 21/26 — the tests use a hand-written fake DynamoDB client, not
+# Mockito's JVM bytecode instrumentation):
 cd router && mvn test
 
 # Glue PySpark aggregation logic:
@@ -256,10 +293,10 @@ make local-demo            # seed a baseline, simulate velocity, score traffic
 docker compose down        # when finished
 ```
 
-`local_demo.py` exercises the real `_compute_score`/`_decide` logic and the same
-`VelocityWriter` the Lambdas use, including the fail-closed path when the
-velocity store is unreachable. It prints `All local demo checks PASSED` on
-success.
+`local_demo.py` drives the score API handler end to end — the same pluggable
+`Scorer` and the same `VelocityWriter` the Lambdas use — including the
+fail-closed path when the velocity store is unreachable. It prints
+`All local demo checks PASSED` on success.
 
 ### Integration tests against the local containers
 
@@ -302,6 +339,7 @@ make test-integration
   "score": 0-100,
   "decision": "allow | review | block",
   "reasons": ["high_txn_velocity", "amount_far_above_baseline", ...],
+  "model_version": "heuristic-v1",
   "velocity": {
     "txn_count_5m": "N",
     "txn_sum_5m": "N.NN",
@@ -313,6 +351,11 @@ make test-integration
   }
 }
 ```
+
+`model_version` identifies the scorer that produced the decision (default
+`heuristic-v1`), so decisions remain auditable as the scoring model evolves. The
+scorer is selected by the `SCORER` env var; an unknown value falls back to the
+heuristic rather than failing the auth path.
 
 **Fail-closed response (velocity store unavailable):**
 ```json
@@ -371,7 +414,14 @@ polls this for live shard status.
 | 30–69 | review | Moderate risk — route to manual review or 3DS |
 | 70–100 | block | High fraud risk — decline transaction |
 
-## Risk Signals
+Thresholds live in `scoring.py` (`REVIEW_THRESHOLD`, `BLOCK_THRESHOLD`) and are
+shared by all scorers via `decide()`.
+
+## Risk Signals (default `HeuristicScorer`)
+
+These are the rules of the default scorer. They are intentionally transparent
+and explainable; a different model can be substituted via the `Scorer` interface
+(`SCORER` env var) without changing the API or the handler.
 
 | Signal | Threshold | Score Impact |
 |--------|-----------|--------------|
@@ -381,6 +431,9 @@ polls this for live shard status.
 | Amount vs baseline | >5x average | +30 |
 | Dollar velocity | >10x baseline avg in 5min | +20 |
 | Device fanout | >3x typical device count in 24h | +25 |
+
+Score is capped at 100. Every decision carries the `reasons` that fired and the
+`model_version`, so it can be audited after the fact.
 
 ## Teardown
 
@@ -394,7 +447,7 @@ bash scripts/deploy.sh --destroy
 |---------|-------|
 | Lambda | Ingest, streaming consumer, score API, WAL monitor |
 | API Gateway (HTTP) | Events API + Score API (`/score`, `/health`) |
-| Kinesis Data Streams | Transaction event stream (2 shards) |
+| Kinesis Data Streams | Transaction event stream (2 shards); durable redelivery buffer |
 | Kinesis Firehose | S3 delivery for batch pipeline |
 | Glue (PySpark) | Daily baseline aggregation job |
 | S3 | Raw events, feature store, dashboard assets |
@@ -404,5 +457,5 @@ bash scripts/deploy.sh --destroy
 | EventBridge | 1-minute schedule for the WAL-monitor Lambda |
 | CloudWatch | Alarms: latency, failures, WAL lag, block rate; custom RiskPulse metrics |
 | SNS | Alert topic for CloudWatch alarm notifications |
-| CDK | All infrastructure as code |
+| CDK | All infrastructure as code (environment-agnostic synth) |
 | VPC | Lambda → ElastiCache private network |

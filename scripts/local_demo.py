@@ -11,7 +11,7 @@ What it does:
   2. Seeds a baseline row for a demo user in the risk_features table.
   3. Simulates the streaming consumer by writing velocity counters via the same
      VelocityWriter the Lambda uses.
-  4. Reuses the score API's _compute_score / _decide logic to score:
+  4. Drives the score API handler (pluggable Scorer) end to end to score:
         a) a clean transaction      -> expect allow
         b) a rapid high-value burst -> expect review/block
         c) a velocity-store outage  -> expect fail-closed review
