@@ -23,25 +23,19 @@ FAIL-CLOSED CAP DECISION (see docs/ARCHITECTURE.md):
 WARM PATH (baselines):
   Baselines are read from the DynamoDB risk_features table (PK=user_id),
   populated daily by the Glue aggregation job. A cache/baseline miss is
-  TOLERATED (defaults are conservative) -- unlike a velocity miss, a missing
-  baseline does not blind the velocity-based fraud signals, so we degrade
-  gracefully rather than failing closed.
+  TOLERATED (defaults are conservative).
 
-SCORING (transparent heuristic for the portfolio project -- swap for a real model):
-  - High transaction velocity (txn_count_5m) raises the score
-  - High dollar velocity (txn_sum_5m) relative to baseline avg raises the score
-  - New/many distinct devices in 24h raises the score
-  - Amount far above the user's baseline average raises the score
+SCORING:
+  Scoring is delegated to a pluggable Scorer (see scoring.py). The default is
+  HeuristicScorer (transparent rules); a model-backed scorer can be dropped in
+  by implementing the Scorer interface and selecting it via the SCORER env var,
+  with no change to this handler. The response carries model_version for
+  auditability.
 
-DECISION THRESHOLDS:
+DECISION THRESHOLDS (defined in scoring.py):
   score < 30   -> allow
   30 <= score < 70 -> review
   score >= 70  -> block
-
-CUSTOM METRICS:
-  Emits RiskPulse/BlockRatePercent and RiskPulse/ScoreDecision counters to
-  CloudWatch so the block-rate alarm and ops dashboard have data to chart.
-  Metric publishing never blocks or fails the scoring response.
 """
 
 import json
@@ -51,6 +45,7 @@ import os
 import boto3
 
 from velocity_writer import VelocityWriter
+from scoring import FeatureVector, get_scorer
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -59,7 +54,6 @@ AWS_REGION = os.environ.get("AWS_REGION", "us-east-1")
 RISK_FEATURES_TABLE = os.environ.get("RISK_FEATURES_TABLE", "riskpulse-risk-features")
 EMIT_METRICS = os.environ.get("EMIT_METRICS", "true").lower() == "true"
 
-# Module-level singletons -- initialized once per warm Lambda container.
 velocity_writer = None
 _ddb_table = None
 _cloudwatch = None
@@ -74,7 +68,6 @@ def _get_velocity_writer() -> VelocityWriter:
 
 
 def _get_risk_features_table():
-    """Lazy DynamoDB table resource (warm-start reuse)."""
     global _ddb_table
     if _ddb_table is None:
         ddb = boto3.resource("dynamodb", region_name=AWS_REGION)
@@ -136,23 +129,23 @@ def handler(event, context):
             "detail": "Could not reach velocity store; routing to manual review per fail-closed policy.",
         })
 
-    score, reasons = _compute_score(
+    result = get_scorer().score(FeatureVector(
         amount=amount,
         txn_count_5m=int(velocity["txn_count_5m"]),
         txn_sum_5m=float(velocity["txn_sum_5m"]),
         distinct_devices_24h=int(velocity["distinct_devices_24h"]),
         baseline_avg=baseline_avg,
         baseline_devices=baseline_devices,
-    )
+    ))
 
-    decision = _decide(score)
-    _emit_decision_metric(decision)
+    _emit_decision_metric(result.decision)
 
     return _response(200, {
         "user_id": user_id,
-        "score": score,
-        "decision": decision,
-        "reasons": reasons,
+        "score": result.score,
+        "decision": result.decision,
+        "reasons": result.reasons,
+        "model_version": result.model_version,
         "velocity": velocity,
         "baseline": {
             "avg_txn_amount": baseline_avg,
@@ -191,50 +184,6 @@ def _health():
         return _response(503, {"status": "down", "error": str(e)})
 
 
-def _compute_score(amount, txn_count_5m, txn_sum_5m, distinct_devices_24h,
-                    baseline_avg, baseline_devices):
-    score = 0
-    reasons = []
-
-    # Velocity: more than 5 transactions in 5 minutes is unusual
-    if txn_count_5m > 10:
-        score += 35
-        reasons.append("high_txn_velocity")
-    elif txn_count_5m > 5:
-        score += 15
-        reasons.append("elevated_txn_velocity")
-
-    # Amount vs baseline
-    if baseline_avg > 0:
-        ratio = amount / baseline_avg
-        if ratio > 5:
-            score += 30
-            reasons.append("amount_far_above_baseline")
-        elif ratio > 2:
-            score += 10
-            reasons.append("amount_above_baseline")
-
-    # Dollar velocity
-    if baseline_avg > 0 and txn_sum_5m > baseline_avg * 10:
-        score += 20
-        reasons.append("high_dollar_velocity")
-
-    # Device fanout
-    if distinct_devices_24h > max(baseline_devices * 3, 3):
-        score += 25
-        reasons.append("unusual_device_fanout")
-
-    return min(score, 100), reasons
-
-
-def _decide(score):
-    if score >= 70:
-        return "block"
-    if score >= 30:
-        return "review"
-    return "allow"
-
-
 def _emit_decision_metric(decision):
     """
     Publish a per-decision counter and a BlockRatePercent gauge so the
@@ -255,8 +204,6 @@ def _emit_decision_metric(decision):
                     "Unit": "Count",
                 },
                 {
-                    # 100 when this request blocked, 0 otherwise -- the alarm
-                    # uses Average over 10 min, which yields the block rate %.
                     "MetricName": "BlockRatePercent",
                     "Value": 100.0 if decision == "block" else 0.0,
                     "Unit": "Percent",

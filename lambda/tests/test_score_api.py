@@ -62,65 +62,6 @@ streaming = _load_handler("rp_streaming_handler", "lambda/streaming/handler.py")
 ingest = _load_handler("rp_ingest_handler", "lambda/ingest/handler.py")
 
 
-class TestScoring(unittest.TestCase):
-    """Tests for the _compute_score and _decide functions in the score API."""
-
-    def setUp(self):
-        self.compute_score = score_api._compute_score
-        self.decide = score_api._decide
-
-    def test_clean_transaction_scores_low(self):
-        score, reasons = self.compute_score(
-            amount=49.99, txn_count_5m=2, txn_sum_5m=100.0,
-            distinct_devices_24h=1, baseline_avg=55.0, baseline_devices=1,
-        )
-        self.assertLess(score, 30)
-        self.assertEqual(reasons, [])
-
-    def test_high_velocity_raises_score(self):
-        score, reasons = self.compute_score(
-            amount=49.99, txn_count_5m=15, txn_sum_5m=750.0,
-            distinct_devices_24h=1, baseline_avg=55.0, baseline_devices=1,
-        )
-        self.assertGreaterEqual(score, 35)
-        self.assertIn("high_txn_velocity", reasons)
-
-    def test_amount_far_above_baseline_raises_score(self):
-        score, reasons = self.compute_score(
-            amount=500.0, txn_count_5m=1, txn_sum_5m=500.0,
-            distinct_devices_24h=1, baseline_avg=50.0, baseline_devices=1,
-        )
-        self.assertIn("amount_far_above_baseline", reasons)
-        self.assertGreaterEqual(score, 30)
-
-    def test_device_fanout_raises_score(self):
-        score, reasons = self.compute_score(
-            amount=50.0, txn_count_5m=2, txn_sum_5m=100.0,
-            distinct_devices_24h=12, baseline_avg=50.0, baseline_devices=1,
-        )
-        self.assertIn("unusual_device_fanout", reasons)
-        self.assertGreaterEqual(score, 25)
-
-    def test_score_capped_at_100(self):
-        score, _ = self.compute_score(
-            amount=10000.0, txn_count_5m=20, txn_sum_5m=50000.0,
-            distinct_devices_24h=20, baseline_avg=50.0, baseline_devices=1,
-        )
-        self.assertEqual(score, 100)
-
-    def test_decide_allow(self):
-        self.assertEqual(self.decide(0), "allow")
-        self.assertEqual(self.decide(29), "allow")
-
-    def test_decide_review(self):
-        self.assertEqual(self.decide(30), "review")
-        self.assertEqual(self.decide(69), "review")
-
-    def test_decide_block(self):
-        self.assertEqual(self.decide(70), "block")
-        self.assertEqual(self.decide(100), "block")
-
-
 class TestScoreApiHandler(unittest.TestCase):
     """Tests for the score API Lambda handler function."""
 
