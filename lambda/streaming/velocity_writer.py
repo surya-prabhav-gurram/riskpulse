@@ -28,17 +28,19 @@ FAIL-CLOSED READS:
   unavailable, possibly under load/attack) that most needs scrutiny.
 
 NODE SELECTION:
-  _get_node() mirrors ConsistentHashRing.java so the Python streaming consumer
-  and the Java router route a given user to the same shard. The Java ring is the
-  source of truth; this is the same MD5-based hash with 8-byte truncation.
+  _get_node() routes via the ConsistentHashRing (consistent_hash_ring.py), a
+  bit-exact Python port of ConsistentHashRing.java. The Python streaming
+  consumer and the Java router therefore route a given user to the SAME shard,
+  and adding/removing a shard remaps only ~1/N of keys (not all of them).
 """
 
-import hashlib
 import logging
 from typing import Dict, List
 
 from redis import Redis
 from redis.connection import ConnectionPool
+
+from consistent_hash_ring import ConsistentHashRing
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +56,8 @@ class VelocityWriter:
 
     def __init__(self, node_endpoints: List[str]):
         """
-        Initialize connection pools for all shard nodes.
+        Initialize connection pools for all shard nodes and build the routing
+        ring from the same endpoints (so routing matches the Java layer).
 
         Args:
             node_endpoints: List of ElastiCache endpoint strings, e.g.
@@ -73,6 +76,9 @@ class VelocityWriter:
                 decode_responses=True,
             )
         self.nodes = node_endpoints
+        self._ring = ConsistentHashRing()
+        for endpoint in node_endpoints:
+            self._ring.add_node(endpoint)
         logger.info("VelocityWriter initialized with %d nodes", len(node_endpoints))
 
     def write_transaction_event(
@@ -145,15 +151,11 @@ class VelocityWriter:
 
     def _get_node(self, key: str) -> str:
         """
-        Consistent hash to select a node. Python equivalent of
-        ConsistentHashRing.getNode() -- uses the same MD5-based hash for
-        consistent routing with the Java router. For single-node deployments
-        (dev) it always returns the first node.
+        Select the shard for a key via the consistent hash ring. For a
+        single-node deployment (dev) the ring trivially returns that node.
+        Routes identically to ConsistentHashRing.java for the same key.
         """
-        if len(self.nodes) == 1:
-            return self.nodes[0]
-        h = int(hashlib.md5(key.encode()).hexdigest()[:8], 16)
-        return self.nodes[h % len(self.nodes)]
+        return self._ring.get_node(key)
 
     @staticmethod
     def _parse_endpoint(endpoint: str):
